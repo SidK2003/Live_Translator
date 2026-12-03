@@ -1,12 +1,24 @@
-"""English speech -> Hindi/Telugu text -> generated speech (sequential GPU swap)."""
+"""English speech -> Hindi/Telugu text -> streaming speech on CUDA."""
 
+import os
 import threading
 import time
 from pathlib import Path
 from queue import Queue
 
-from faster_whisper import WhisperModel
+PROJECT_DIR = Path(__file__).resolve().parent
+MODEL_CACHE = PROJECT_DIR / "model_cache"
+os.environ.setdefault("HF_HOME", str(MODEL_CACHE))
+os.environ.setdefault("HF_HUB_CACHE", str(MODEL_CACHE / "hub"))
+os.environ.setdefault("HF_ASSETS_CACHE", str(MODEL_CACHE / "assets"))
+os.environ.setdefault("HF_XET_CACHE", str(MODEL_CACHE / "xet"))
 
+from faster_whisper import WhisperModel
+import numpy as np
+import soundfile as sf
+import torch
+
+from audio_stream import StreamingAudioPlayer
 from push_to_talk import PushToTalk
 from translator import SarvamTranslator
 from tts import IndicSpeakTTS
@@ -16,19 +28,28 @@ from tts import IndicSpeakTTS
 # ==================================
 
 # Change only this value to switch the complete pipeline.
-TARGET_LANGUAGE = "Telugu"  # "Telugu" or "Hindi"
+TARGET_LANGUAGE = "Hindi"  # "Telugu" or "Hindi"
 
 # Set to True to save push-to-talk .wav recordings and .txt transcripts.
 SAVE_RECORDINGS_AND_TRANSCRIPTS = False
 
 WHISPER_MODEL = "small.en"
+WHISPER_DEVICE = "cuda"
+WHISPER_COMPUTE_TYPE = "int8_float16" if WHISPER_DEVICE == "cuda" else "int8"
+WHISPER_BEAM_SIZE = 1
 WHISPER_THREADS = 8
 
-# Both Sarvam-Translate and Indic-Speak rest in CPU RAM and swap onto CUDA
-# sequentially so each runs at full GPU speed without exceeding 12 GB VRAM.
+# Keep Whisper, Sarvam-Translate (INT4 ~2.85 GB), and Indic-Speak (INT4 ~2.6 GB)
+# resident on CUDA simultaneously when VRAM permits; fall back to swap if tight.
+RESIDENT_MODELS = True
 TTS_DEVICE = "cuda"
 
-PROJECT_DIR = Path(__file__).resolve().parent
+# Streaming audio output settings (None = Windows default speaker; set to a
+# virtual cable name/index later to route directly into Discord).
+STREAM_AUDIO_PLAYBACK = True
+AUDIO_OUTPUT_DEVICE = None
+SAVE_AUDIO_OUTPUT = True
+
 RECORDINGS_DIR = PROJECT_DIR / "recordings"
 AUDIO_OUTPUT_DIR = PROJECT_DIR / "audio_output"
 
@@ -46,14 +67,17 @@ if TARGET_LANGUAGE not in {"Hindi", "Telugu"}:
 
 
 def load_stt_model():
-    print("\nLoading faster-whisper...")
+    print(f"\nLoading faster-whisper ({WHISPER_MODEL} on {WHISPER_DEVICE}, {WHISPER_COMPUTE_TYPE})...")
 
-    model = WhisperModel(
-        WHISPER_MODEL,
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=WHISPER_THREADS,
-    )
+    kwargs = {
+        "device": WHISPER_DEVICE,
+        "compute_type": WHISPER_COMPUTE_TYPE,
+        "cpu_threads": WHISPER_THREADS,
+    }
+    try:
+        model = WhisperModel(WHISPER_MODEL, local_files_only=True, **kwargs)
+    except Exception:
+        model = WhisperModel(WHISPER_MODEL, **kwargs)
 
     print("Whisper loaded successfully!")
     return model
@@ -66,17 +90,20 @@ def load_stt_model():
 
 def transcribe_audio(model, audio_input, save_transcript=False, transcript_path=None):
     print("\n[STT] Transcribing audio...")
+    stt_start = time.perf_counter()
 
     whisper_input = str(audio_input) if isinstance(audio_input, Path) else audio_input
     segments, _info = model.transcribe(
         whisper_input,
         language="en",
         task="transcribe",
-        beam_size=5,
+        beam_size=WHISPER_BEAM_SIZE,
         vad_filter=True,
     )
 
     transcript = " ".join(segment.text.strip() for segment in segments).strip()
+    stt_elapsed = time.perf_counter() - stt_start
+    print(f"[STT] Transcribed in {stt_elapsed:.2f}s")
 
     if not transcript:
         print("[STT] No speech detected.")
@@ -99,7 +126,14 @@ def transcribe_audio(model, audio_input, save_transcript=False, transcript_path=
 # ==================================
 
 
-def processing_worker(audio_queue, whisper_model, translator, tts_model, language):
+def processing_worker(
+    audio_queue,
+    whisper_model,
+    translator,
+    tts_model,
+    language,
+    audio_player=None,
+):
     while True:
         item = audio_queue.get()
 
@@ -123,7 +157,7 @@ def processing_worker(audio_queue, whisper_model, translator, tts_model, languag
                     f"{stem}_{language.lower()}.txt"
                 )
 
-            # Stage 1: English speech -> text (CPU)
+            # Stage 1: English speech -> text (CUDA)
             english_text = transcribe_audio(
                 whisper_model,
                 audio_input,
@@ -133,7 +167,7 @@ def processing_worker(audio_queue, whisper_model, translator, tts_model, languag
             if not english_text:
                 continue
 
-            # Stage 2: English text -> selected Indian language (swaps Sarvam onto CUDA)
+            # Stage 2: English text -> selected Indian language (CUDA-resident INT4)
             print(f"\n[TRANSLATION] Translating into {language}...")
             translated_text = translator.translate(english_text, language=language)
 
@@ -149,19 +183,48 @@ def processing_worker(audio_queue, whisper_model, translator, tts_model, languag
                 translated_txt_path.write_text(translated_text, encoding="utf-8")
                 print(f"Translation saved: {translated_txt_path}")
 
-            # Stage 3: Selected Indian language text -> speech (swaps Indic-Speak onto CUDA)
+            # Stage 3: Selected Indian language text -> streaming speech playback
             audio_file = AUDIO_OUTPUT_DIR / f"{stem}_{language.lower()}.wav"
-            print(f"\n[TTS] Generating {language} speech...")
-            generated_audio = tts_model.synthesize(
+            print(f"\n[TTS] Streaming {language} speech...")
+            tts_start = time.perf_counter()
+            ttfa = None
+            chunks = []
+            for chunk in tts_model.synthesize_stream(
                 text=translated_text,
                 language=language,
-                output_path=audio_file,
-            )
-            print(f"[TTS] Speech ready: {generated_audio}")
+                chunk_frames=4,
+                context_frames=2,
+            ):
+                if ttfa is None:
+                    ttfa = time.perf_counter() - tts_start
+                    total_ttfa = time.perf_counter() - pipeline_start
+                    print(
+                        f"[TTS] First audio chunk in {ttfa:.2f}s "
+                        f"(end-to-end TTFA: {total_ttfa:.2f}s)"
+                    )
+                if audio_player is not None:
+                    audio_player.push(chunk)
+                chunks.append(chunk)
+
+            tts_gen_elapsed = time.perf_counter() - tts_start
+            if chunks:
+                full_audio = np.concatenate(chunks)
+                audio_dur = len(full_audio) / 24000.0
+                print(
+                    f"[TTS] Finished {audio_dur:.2f}s audio in {tts_gen_elapsed:.2f}s"
+                )
+                if SAVE_AUDIO_OUTPUT:
+                    sf.write(str(audio_file), full_audio, 24000)
+                    print(f"[TTS] Speech saved: {audio_file}")
+            else:
+                print("[TTS] No audio frames generated.")
+
             print(
-                f"[PIPELINE] Total stage time: "
+                f"[PIPELINE] Total compute time: "
                 f"{time.perf_counter() - pipeline_start:.2f}s"
             )
+            if audio_player is not None:
+                audio_player.wait()
 
         except Exception as exc:
             print(f"\n[PIPELINE ERROR] {type(exc).__name__}: {exc}")
@@ -176,11 +239,23 @@ def processing_worker(audio_queue, whisper_model, translator, tts_model, languag
 
 
 def main():
+    audio_player = None
+    if STREAM_AUDIO_PLAYBACK:
+        try:
+            audio_player = StreamingAudioPlayer(
+                sample_rate=24000, device=AUDIO_OUTPUT_DEVICE
+            )
+        except Exception as exc:
+            print(f"[AUDIO WARNING] Streaming playback disabled ({type(exc).__name__}: {exc})")
+
     print("================================")
     print("       LIVE TRANSLATOR")
     print("================================")
     print(f"Target language: {TARGET_LANGUAGE}")
-    print(f"TTS device: {TTS_DEVICE} (sequential swap)")
+    print(f"STT device: {WHISPER_DEVICE} ({WHISPER_COMPUTE_TYPE}, beam={WHISPER_BEAM_SIZE})")
+    print(f"TTS device: {TTS_DEVICE} ({'CUDA-resident' if RESIDENT_MODELS else 'sequential swap'})")
+    if audio_player is not None:
+        print(f"Audio output: {audio_player.device_name} (24 kHz streaming)")
     print(
         "Save recordings/transcripts: "
         f"{'ON' if SAVE_RECORDINGS_AND_TRANSCRIPTS else 'OFF'}"
@@ -188,14 +263,28 @@ def main():
 
     audio_queue = Queue()
 
-    # Load all models once into CPU RAM; translator and TTS swap onto CUDA on demand.
     whisper_model = load_stt_model()
-    translator = SarvamTranslator()
-    tts_model = IndicSpeakTTS(device=TTS_DEVICE)
+    translator = SarvamTranslator(resident=RESIDENT_MODELS)
+    try:
+        tts_model = IndicSpeakTTS(
+            device=TTS_DEVICE, resident=RESIDENT_MODELS, quantize=True
+        )
+    except torch.OutOfMemoryError:
+        print("\n[VRAM] Not enough free VRAM for simultaneous residency; falling back to swap mode.")
+        translator.resident = False
+        translator._move_to_cpu()
+        tts_model = IndicSpeakTTS(device=TTS_DEVICE, resident=False, quantize=True)
 
     worker = threading.Thread(
         target=processing_worker,
-        args=(audio_queue, whisper_model, translator, tts_model, TARGET_LANGUAGE),
+        args=(
+            audio_queue,
+            whisper_model,
+            translator,
+            tts_model,
+            TARGET_LANGUAGE,
+            audio_player,
+        ),
         daemon=True,
     )
     worker.start()
@@ -214,6 +303,8 @@ def main():
         audio_queue.join()
         audio_queue.put(None)
         worker.join()
+        if audio_player is not None:
+            audio_player.close()
         print("\nLive Translator stopped.")
 
 
