@@ -35,9 +35,9 @@ SAVE_RECORDINGS_AND_TRANSCRIPTS = False
 
 WHISPER_MODEL = "small.en"
 WHISPER_DEVICE = "cuda"
-WHISPER_COMPUTE_TYPE = "int8_float16" if WHISPER_DEVICE == "cuda" else "int8"
-WHISPER_BEAM_SIZE = 1
-WHISPER_THREADS = 8
+WHISPER_COMPUTE_TYPE = "float16" if WHISPER_DEVICE == "cuda" else "int8"
+WHISPER_BEAM_SIZE = 5
+WHISPER_THREADS = 32
 
 # Keep Whisper, Sarvam-Translate (INT4 ~2.85 GB), and Indic-Speak (INT4 ~2.6 GB)
 # resident on CUDA simultaneously when VRAM permits; fall back to swap if tight.
@@ -45,17 +45,19 @@ RESIDENT_MODELS = True
 TTS_DEVICE = "cuda"
 
 # Streaming audio output settings (None = Windows default speaker; set to a
-# virtual cable name/index later to route directly into Discord).
+# virtual cable name like "CABLE Input" or device index to route into Discord).
 STREAM_AUDIO_PLAYBACK = True
 AUDIO_OUTPUT_DEVICE = None
-SAVE_AUDIO_OUTPUT = True
+# Set to True to save streamed TTS .wav files in audio_output/.
+SAVE_AUDIO_OUTPUT = False
 
 RECORDINGS_DIR = PROJECT_DIR / "recordings"
 AUDIO_OUTPUT_DIR = PROJECT_DIR / "audio_output"
 
 if SAVE_RECORDINGS_AND_TRANSCRIPTS:
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-AUDIO_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+if SAVE_AUDIO_OUTPUT:
+    AUDIO_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 if TARGET_LANGUAGE not in {"Hindi", "Telugu"}:
     raise ValueError("TARGET_LANGUAGE must be either 'Hindi' or 'Telugu'.")
@@ -188,7 +190,8 @@ def processing_worker(
             print(f"\n[TTS] Streaming {language} speech...")
             tts_start = time.perf_counter()
             ttfa = None
-            chunks = []
+            total_samples = 0
+            chunks = [] if SAVE_AUDIO_OUTPUT else None
             for chunk in tts_model.synthesize_stream(
                 text=translated_text,
                 language=language,
@@ -204,17 +207,19 @@ def processing_worker(
                     )
                 if audio_player is not None:
                     audio_player.push(chunk)
-                chunks.append(chunk)
+                total_samples += len(chunk)
+                if chunks is not None:
+                    chunks.append(chunk)
 
             tts_gen_elapsed = time.perf_counter() - tts_start
-            if chunks:
-                full_audio = np.concatenate(chunks)
-                audio_dur = len(full_audio) / 24000.0
+            if total_samples > 0:
+                audio_dur = total_samples / 24000.0
                 print(
                     f"[TTS] Finished {audio_dur:.2f}s audio in {tts_gen_elapsed:.2f}s"
                 )
-                if SAVE_AUDIO_OUTPUT:
-                    sf.write(str(audio_file), full_audio, 24000)
+                if SAVE_AUDIO_OUTPUT and chunks:
+                    AUDIO_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                    sf.write(str(audio_file), np.concatenate(chunks), 24000)
                     print(f"[TTS] Speech saved: {audio_file}")
             else:
                 print("[TTS] No audio frames generated.")
@@ -255,11 +260,15 @@ def main():
     print(f"STT device: {WHISPER_DEVICE} ({WHISPER_COMPUTE_TYPE}, beam={WHISPER_BEAM_SIZE})")
     print(f"TTS device: {TTS_DEVICE} ({'CUDA-resident' if RESIDENT_MODELS else 'sequential swap'})")
     if audio_player is not None:
-        print(f"Audio output: {audio_player.device_name} (24 kHz streaming)")
+        print(
+            f"Audio output: {audio_player.device_name} "
+            f"({audio_player.stream_sample_rate} Hz streaming)"
+        )
     print(
         "Save recordings/transcripts: "
         f"{'ON' if SAVE_RECORDINGS_AND_TRANSCRIPTS else 'OFF'}"
     )
+    print(f"Save streamed audio: {'ON' if SAVE_AUDIO_OUTPUT else 'OFF'}")
 
     audio_queue = Queue()
 

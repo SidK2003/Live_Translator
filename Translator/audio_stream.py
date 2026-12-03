@@ -21,12 +21,27 @@ class StreamingAudioPlayer:
         self.sample_rate = sample_rate
         self.device = device
         self._queue: Queue[Optional[np.ndarray]] = Queue()
-        self._stream = sd.OutputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="float32",
-            device=self.device,
-        )
+        self._stream_rate = sample_rate
+        try:
+            self._stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                device=self.device,
+            )
+        except sd.PortAudioError:
+            dev_info = sd.query_devices(
+                sd.default.device[1] if self.device is None else self.device,
+                kind="output",
+            )
+            fallback_rate = int(dev_info["default_samplerate"])
+            self._stream_rate = fallback_rate
+            self._stream = sd.OutputStream(
+                samplerate=fallback_rate,
+                channels=1,
+                dtype="float32",
+                device=self.device,
+            )
         self._stream.start()
         self._closed = False
         self._thread = threading.Thread(target=self._playback_loop, daemon=True)
@@ -38,6 +53,18 @@ class StreamingAudioPlayer:
         info = sd.query_devices(dev_idx)
         return str(info["name"])
 
+    @property
+    def stream_sample_rate(self) -> int:
+        return self._stream_rate
+
+    def _resample_if_needed(self, audio: np.ndarray) -> np.ndarray:
+        if self._stream_rate == self.sample_rate or len(audio) < 2:
+            return audio
+        out_len = max(1, int(round(len(audio) * self._stream_rate / self.sample_rate)))
+        x_old = np.linspace(0.0, 1.0, len(audio), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+        return np.interp(x_new, x_old, audio).astype(np.float32)
+
     def _playback_loop(self) -> None:
         while True:
             chunk = self._queue.get()
@@ -46,8 +73,9 @@ class StreamingAudioPlayer:
                     return
                 if len(chunk) == 0:
                     continue
-                pcm = np.ascontiguousarray(chunk, dtype=np.float32).reshape(-1, 1)
-                self._stream.write(pcm)
+                mono = np.ascontiguousarray(chunk, dtype=np.float32).reshape(-1)
+                mono = self._resample_if_needed(mono)
+                self._stream.write(mono.reshape(-1, 1))
             except Exception as exc:
                 print(f"\n[AUDIO PLAYBACK ERROR] {type(exc).__name__}: {exc}")
             finally:
@@ -73,3 +101,16 @@ class StreamingAudioPlayer:
         self._thread.join(timeout=5.0)
         self._stream.stop()
         self._stream.close()
+
+
+def list_output_devices() -> None:
+    """Print available audio output devices for configuring AUDIO_OUTPUT_DEVICE."""
+    apis = sd.query_hostapis()
+    for idx, dev in enumerate(sd.query_devices()):
+        if dev["max_output_channels"] > 0:
+            api_name = apis[dev["hostapi"]]["name"]
+            print(f"{idx:2d}: {dev['name']} [{api_name}] ({int(dev['default_samplerate'])} Hz)")
+
+
+if __name__ == "__main__":
+    list_output_devices()
