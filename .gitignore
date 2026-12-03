@@ -1,0 +1,18 @@
+# Python virtual environment & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# Downloaded LLMs, TTS/STT models, and Hugging Face auth tokens
+Translator/model_cache/
+Translator/torch_cache/
+Translator/pip_cache/
+Translator/temp/
+
+# Generated audio & recordings (scripts recreate these folders automatically)
+Translator/audio_output/
+Translator/recordings/
+Translator/recordings and text/
+
+# Optional: exclude old scratch backup if you don't want it on GitHub
+backup/

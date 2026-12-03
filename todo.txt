@@ -1,0 +1,2 @@
+1) Make the inference faster 
+2) Integrate it with discord
