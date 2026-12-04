@@ -48,15 +48,37 @@ os.environ.setdefault("TEMP", str(TEMP_DIR))
 os.environ.setdefault("TMP", str(TEMP_DIR))
 
 MODEL_ID = "bodhan-ai/indic-speak"
-SUPPORTED_LANGUAGES = {"Hindi", "Telugu"}
 CPU_THREADS = 32
+FALLBACK_SPEAKER = "Amit"
 
-# These are documented built-in speakers for the corresponding languages.
-# Keep one fixed voice per language for predictable output.
+# Official built-in speaker defaults per language from bodhan-ai/indic-speak.
 DEFAULT_SPEAKERS = {
+    "Assamese": "Ankur",
+    "Bengali": "Sourav",
+    "Bhili": "Govind",
+    "Bodo": "Sansuma",
+    "Dogri": "Sham",
+    "English": "Amit",
+    "Gujarati": "Parth",
     "Hindi": "Amit",
+    "Kannada": "Adarsh",
+    "Kashmiri": "Ishfaq",
+    "Konkani": "Sandeep",
+    "Maithili": "Madhukar",
+    "Malayalam": "Kiran",
+    "Manipuri": "Chaoba",
+    "Marathi": "Chinmay",
+    "Nepali": "Sagar",
+    "Odia": "Akash",
+    "Punjabi": "Manpreet",
+    "Sanskrit": "Aryaman",
+    "Santali": "Sibu",
+    "Sindhi": "Rano",
+    "Tamil": "Arun",
     "Telugu": "Vamsi",
+    "Urdu": "Zaid",
 }
+SUPPORTED_LANGUAGES = set(DEFAULT_SPEAKERS)
 
 # Download just the files needed for inference, rather than unrelated metadata.
 MODEL_ALLOW_PATTERNS = [
@@ -496,21 +518,37 @@ class IndicSpeakTTS:
             self._torch.cuda.synchronize()
             print(f"[SWAP] Indic-Speak -> CUDA in {time.perf_counter() - start:.2f}s")
 
+    @staticmethod
+    def _resolve_language_and_speaker(
+        language: str, speaker: Optional[str] = None
+    ) -> tuple[str, str]:
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError("language must be a non-empty string.")
+        normalized_language = language.strip().title()
+        if speaker is not None and speaker.strip():
+            return normalized_language, speaker.strip()
+        if normalized_language in DEFAULT_SPEAKERS:
+            return normalized_language, DEFAULT_SPEAKERS[normalized_language]
+        print(
+            f"[WARNING] No dedicated voice mapped for {normalized_language!r} in "
+            f"Indic-Speak; trying fallback voice {FALLBACK_SPEAKER!r}."
+        )
+        return normalized_language, FALLBACK_SPEAKER
+
     def synthesize(
         self,
         text: str,
         language: str,
         output_path: Optional[Union[str, Path]] = None,
+        speaker: Optional[str] = None,
     ) -> Path:
-        """Generate a WAV file from Hindi or Telugu text."""
+        """Generate a WAV file from text in any supported Indic-Speak language."""
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must be a non-empty string.")
 
-        normalized_language = language.strip().title()
-        if normalized_language not in SUPPORTED_LANGUAGES:
-            raise ValueError(
-                f"Unsupported language: {language!r}. Choose Hindi or Telugu."
-            )
+        normalized_language, resolved_speaker = self._resolve_language_and_speaker(
+            language, speaker
+        )
 
         if output_path is None:
             import datetime
@@ -525,11 +563,10 @@ class IndicSpeakTTS:
                 output_file = BASE_DIR / output_file
 
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        speaker = DEFAULT_SPEAKERS[normalized_language]
 
         print(
             f"Generating {normalized_language} speech "
-            f"with the {speaker} voice on {self.compute_device}..."
+            f"with the {resolved_speaker} voice on {self.compute_device}..."
         )
         try:
             if self.compute_device == "cuda":
@@ -537,7 +574,7 @@ class IndicSpeakTTS:
 
             clean_text = text.strip()
             max_tokens = min(2520, max(450, len(clean_text) * 14))
-            prompt = self._build_prompt(self._tts.tok, clean_text, speaker)
+            prompt = self._build_prompt(self._tts.tok, clean_text, resolved_speaker)
 
             synth_start = time.perf_counter()
             with self._torch.inference_mode():
@@ -607,27 +644,27 @@ class IndicSpeakTTS:
         language: str,
         chunk_frames: int = 8,
         context_frames: int = 2,
+        speaker: Optional[str] = None,
     ):
         """Yield 24 kHz float32 PCM chunks incrementally as SNAC frames are generated."""
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must be a non-empty string.")
-        normalized_language = language.strip().title()
-        if normalized_language not in SUPPORTED_LANGUAGES:
-            raise ValueError(
-                f"Unsupported language: {language!r}. Choose Hindi or Telugu."
-            )
+        normalized_language, resolved_speaker = self._resolve_language_and_speaker(
+            language, speaker
+        )
         if self._fast_runner is None or self._tts.device != "cuda":
-            wav_path = self.synthesize(text=text, language=normalized_language)
+            wav_path = self.synthesize(
+                text=text, language=normalized_language, speaker=resolved_speaker
+            )
             import soundfile as sf
 
             audio, _ = sf.read(str(wav_path), dtype="float32")
             yield audio
             return
 
-        speaker = DEFAULT_SPEAKERS[normalized_language]
         clean_text = text.strip()
         max_tokens = min(2520, max(450, len(clean_text) * 14))
-        prompt = self._build_prompt(self._tts.tok, clean_text, speaker)
+        prompt = self._build_prompt(self._tts.tok, clean_text, resolved_speaker)
         base = self._tts._base
         hi = base + 7 * 4096
 
@@ -675,26 +712,28 @@ class IndicSpeakTTS:
 def _run_test(language: str) -> None:
     test_texts = {
         "Hindi": "नमस्ते! यह मेरे लाइव ट्रांसलेटर का परीक्षण है।",
+        "Marathi": "नमस्कार! ही माझ्या लाइव्ह ट्रान्सलेटरची चाचणी आहे.",
         "Telugu": "నమస్కారం! ఇది నా లైవ్ ట్రాన్స్‌లేటర్ పరీక్ష.",
     }
+    normalized = language.strip().title()
+    text = test_texts.get(normalized, f"Testing {normalized} speech synthesis.")
 
     tts = IndicSpeakTTS()
     tts.synthesize(
-        text=test_texts[language],
-        language=language,
-        output_path=AUDIO_OUTPUT_DIR / f"indic_speak_test_{language.lower()}.wav",
+        text=text,
+        language=normalized,
+        output_path=AUDIO_OUTPUT_DIR / f"indic_speak_test_{normalized.lower()}.wav",
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Test Indic-Speak Hindi/Telugu text-to-speech"
+        description="Test Indic-Speak text-to-speech"
     )
     parser.add_argument(
         "--language",
-        choices=sorted(SUPPORTED_LANGUAGES),
         default="Telugu",
-        help="Language for the sample speech (default: Telugu).",
+        help="Target language for sample speech (default: Telugu).",
     )
     args = parser.parse_args()
     _run_test(args.language)

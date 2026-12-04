@@ -27,27 +27,37 @@ from tts import IndicSpeakTTS
 # CONFIGURATION
 # ==================================
 
-# Change only this value to switch the complete pipeline.
-TARGET_LANGUAGE = "Hindi"  # "Telugu" or "Hindi"
+# Change only this value to switch the complete pipeline (e.g., "Marathi", "Hindi", "Telugu", "Tamil", ...).
+TARGET_LANGUAGE = "Marathi"
+# Optional voice override (None = native default speaker for TARGET_LANGUAGE, e.g., Chinmay/Anagha for Marathi).
+TTS_SPEAKER = None
 
 # Set to True to save push-to-talk .wav recordings and .txt transcripts.
 SAVE_RECORDINGS_AND_TRANSCRIPTS = False
 
-WHISPER_MODEL = "small.en"
-WHISPER_DEVICE = "cuda"
+WHISPER_MODEL = "medium.en"
+WHISPER_DEVICE = "cpu"
 WHISPER_COMPUTE_TYPE = "float16" if WHISPER_DEVICE == "cuda" else "int8"
 WHISPER_BEAM_SIZE = 5
 WHISPER_THREADS = 32
 
-# Keep Whisper, Sarvam-Translate (INT4 ~2.85 GB), and Indic-Speak (INT4 ~2.6 GB)
-# resident on CUDA simultaneously when VRAM permits; fall back to swap if tight.
+# Keep Whisper, Sarvam-Translate, and Indic-Speak resident on CUDA
+# simultaneously when VRAM permits; fall back to swap if tight.
 RESIDENT_MODELS = True
+# Sarvam-Translate precision toggle:
+# - "int4" -> ~2.85 GB VRAM (fastest, smallest footprint)
+# - "int8" -> ~4.25 GB VRAM (higher precision; still fits on 12 GB GPU with TTS)
+# - "bf16" -> ~7.25 GB VRAM (full precision text-only; auto-swaps if VRAM is tight)
+SARVAM_QUANTIZATION = "int8"
 TTS_DEVICE = "cuda"
 
-# Streaming audio output settings (None = Windows default speaker; set to a
-# virtual cable name like "CABLE Input" or device index to route into Discord).
+# Streaming audio output settings:
+# - SEND_AUDIO_TO_DISCORD = True  -> route TTS audio to Virtual Audio Cable for Discord
+# - SEND_AUDIO_TO_DISCORD = False -> play TTS audio on your Windows default speaker/headphones
 STREAM_AUDIO_PLAYBACK = True
-AUDIO_OUTPUT_DEVICE = None
+SEND_AUDIO_TO_DISCORD = False
+DISCORD_OUTPUT_DEVICE = "Line 1 (Virtual Audio Cable)"
+AUDIO_OUTPUT_DEVICE = DISCORD_OUTPUT_DEVICE if SEND_AUDIO_TO_DISCORD else None
 # Set to True to save streamed TTS .wav files in audio_output/.
 SAVE_AUDIO_OUTPUT = False
 
@@ -59,8 +69,9 @@ if SAVE_RECORDINGS_AND_TRANSCRIPTS:
 if SAVE_AUDIO_OUTPUT:
     AUDIO_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-if TARGET_LANGUAGE not in {"Hindi", "Telugu"}:
-    raise ValueError("TARGET_LANGUAGE must be either 'Hindi' or 'Telugu'.")
+if not isinstance(TARGET_LANGUAGE, str) or not TARGET_LANGUAGE.strip():
+    raise ValueError("TARGET_LANGUAGE must be a non-empty language name.")
+TARGET_LANGUAGE = TARGET_LANGUAGE.strip()
 
 
 # ==================================
@@ -169,7 +180,7 @@ def processing_worker(
             if not english_text:
                 continue
 
-            # Stage 2: English text -> selected Indian language (CUDA-resident INT4)
+            # Stage 2: English text -> selected Indian language (CUDA-resident)
             print(f"\n[TRANSLATION] Translating into {language}...")
             translated_text = translator.translate(english_text, language=language)
 
@@ -197,6 +208,7 @@ def processing_worker(
                 language=language,
                 chunk_frames=4,
                 context_frames=2,
+                speaker=TTS_SPEAKER,
             ):
                 if ttfa is None:
                     ttfa = time.perf_counter() - tts_start
@@ -257,11 +269,15 @@ def main():
     print("       LIVE TRANSLATOR")
     print("================================")
     print(f"Target language: {TARGET_LANGUAGE}")
+    if TTS_SPEAKER:
+        print(f"TTS speaker: {TTS_SPEAKER}")
     print(f"STT device: {WHISPER_DEVICE} ({WHISPER_COMPUTE_TYPE}, beam={WHISPER_BEAM_SIZE})")
+    print(f"Translation precision: {SARVAM_QUANTIZATION.upper()} ({'CUDA-resident' if RESIDENT_MODELS else 'sequential swap'})")
     print(f"TTS device: {TTS_DEVICE} ({'CUDA-resident' if RESIDENT_MODELS else 'sequential swap'})")
     if audio_player is not None:
+        route = "Discord" if SEND_AUDIO_TO_DISCORD else "Windows default"
         print(
-            f"Audio output: {audio_player.device_name} "
+            f"Audio output [{route}]: {audio_player.device_name} "
             f"({audio_player.stream_sample_rate} Hz streaming)"
         )
     print(
@@ -273,7 +289,9 @@ def main():
     audio_queue = Queue()
 
     whisper_model = load_stt_model()
-    translator = SarvamTranslator(resident=RESIDENT_MODELS)
+    translator = SarvamTranslator(
+        resident=RESIDENT_MODELS, quantization=SARVAM_QUANTIZATION
+    )
     try:
         tts_model = IndicSpeakTTS(
             device=TTS_DEVICE, resident=RESIDENT_MODELS, quantize=True

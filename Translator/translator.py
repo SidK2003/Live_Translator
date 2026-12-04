@@ -114,12 +114,51 @@ def _load_text_only_gemma3(model_dir: Path) -> Gemma3ForCausalLM:
 
 class SarvamTranslator:
     MODEL_ID = "sarvamai/sarvam-translate"
-    SUPPORTED_LANGUAGES = {"Hindi", "Telugu"}
+    SUPPORTED_LANGUAGES = {
+        "Assamese",
+        "Bengali",
+        "Bodo",
+        "Dogri",
+        "English",
+        "Gujarati",
+        "Hindi",
+        "Kannada",
+        "Kashmiri",
+        "Konkani",
+        "Maithili",
+        "Malayalam",
+        "Manipuri",
+        "Marathi",
+        "Nepali",
+        "Odia",
+        "Punjabi",
+        "Sanskrit",
+        "Santali",
+        "Sindhi",
+        "Tamil",
+        "Telugu",
+        "Urdu",
+    }
 
-    def __init__(self, resident: bool = False, group_size: int = 128):
+    def __init__(
+        self,
+        resident: bool = False,
+        group_size: int = 128,
+        quantization: str = "int4",
+    ):
         self.resident = resident
+        self.quantization = quantization.strip().lower()
+        if self.quantization not in {"int4", "int8", "bf16"}:
+            raise ValueError(
+                f"Unsupported quantization: {quantization!r}. "
+                "Choose 'int4', 'int8', or 'bf16'."
+            )
+
         mode_desc = "CUDA-resident" if resident else "CPU-resident for GPU swap"
-        print(f"\nLoading Sarvam-Translate (text-only INT4, {mode_desc})...")
+        print(
+            f"\nLoading Sarvam-Translate "
+            f"(text-only {self.quantization.upper()}, {mode_desc})..."
+        )
 
         if not torch.cuda.is_available():
             raise RuntimeError(
@@ -133,11 +172,13 @@ class SarvamTranslator:
         self.model = _load_text_only_gemma3(model_dir)
 
         target_device = "cuda" if self.resident else "cpu"
-        quantize_linear_layers(
-            self.model.model.layers,
-            group_size=group_size,
-            target_device=target_device,
-        )
+        if self.quantization in {"int4", "int8"}:
+            quantize_linear_layers(
+                self.model.model.layers,
+                group_size=group_size,
+                target_device=target_device,
+                mode=self.quantization,
+            )
 
         self.model.to(target_device)
         self.model.tie_weights()
@@ -158,7 +199,7 @@ class SarvamTranslator:
         )
         print(
             f"Sarvam-Translate ready on {target_device.upper()} "
-            f"(~{vram_gb:.2f} GB text-only INT4, vision tower skipped)!"
+            f"(~{vram_gb:.2f} GB text-only {self.quantization.upper()}, vision tower skipped)!"
         )
         print("Model cache:", MODEL_CACHE)
 
@@ -188,11 +229,14 @@ class SarvamTranslator:
         if not isinstance(english_text, str) or not english_text.strip():
             return ""
 
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError("language must be a non-empty string.")
+
         normalized_language = language.strip().title()
         if normalized_language not in self.SUPPORTED_LANGUAGES:
-            raise ValueError(
-                f"Unsupported target language: {language!r}. "
-                "Choose 'Hindi' or 'Telugu'."
+            print(
+                f"[WARNING] {normalized_language!r} is outside Sarvam-Translate's "
+                "22 Indian languages + English; trying anyway."
             )
 
         messages = [
